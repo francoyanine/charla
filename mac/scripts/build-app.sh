@@ -50,6 +50,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.business</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Charla usa el micrófono para grabar las notas de voz que envías.</string>
   <key>NSHumanReadableCopyright</key><string>Everfresh Media</string>
 </dict>
 </plist>

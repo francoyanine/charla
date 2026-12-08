@@ -1,0 +1,8 @@
+{
+  "name": "charla-pruebas-como-slack",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@electric-sql/pglite": "*"
+  }
+}

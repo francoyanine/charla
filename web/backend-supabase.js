@@ -71,16 +71,49 @@ export function crear(cfg) {
         .eq('channel_id', canalId).order('created_at', { ascending: false }).limit(600));
       return filas.reverse();
     },
-    async enviar(canalId, texto, { parentId = null, archivo = null } = {}) {
-      let adj = null;
-      if (archivo) {
-        if (archivo.size > 25 * 1024 * 1024) throw new Error('El archivo pesa más de 25 MB.');
-        const limpio = archivo.name.normalize('NFD').replace(/[^\w.-]+/g, '_');
-        const ruta = `${canalId}/${crypto.randomUUID()}-${limpio}`;
-        ok(await sb.storage.from(BUCKET).upload(ruta, archivo, { contentType: archivo.type || 'application/octet-stream' }));
-        adj = { nombre: archivo.name, tipo: archivo.type, tamano: archivo.size, ruta };
+    // Sube un archivo al bucket privado avisando el avance (0 a 1).
+    async subir(canalId, archivo, alAvance = () => {}) {
+      if (archivo.size > 25 * 1024 * 1024) throw new Error(`${archivo.name} pesa más de 25 MB.`);
+      const limpio = archivo.name.normalize('NFD').replace(/[^\w.-]+/g, '_');
+      const ruta = `${canalId}/${crypto.randomUUID()}-${limpio}`;
+      const { data: { session } } = await sb.auth.getSession();
+      await new Promise((bien, mal) => {
+        const x = new XMLHttpRequest();
+        x.open('POST', `${cfg.supabaseUrl}/storage/v1/object/${BUCKET}/${ruta}`);
+        x.setRequestHeader('Authorization', `Bearer ${session?.access_token || cfg.supabaseAnonKey}`);
+        x.setRequestHeader('apikey', cfg.supabaseAnonKey);
+        x.setRequestHeader('Content-Type', archivo.type || 'application/octet-stream');
+        x.setRequestHeader('x-upsert', 'false');
+        x.upload.onprogress = (e) => { if (e.lengthComputable) alAvance(e.loaded / e.total); };
+        x.onload = () => {
+          if (x.status >= 200 && x.status < 300) return bien();
+          let detalle = ''; try { detalle = JSON.parse(x.responseText).message || ''; } catch { /* sin detalle */ }
+          mal(new Error(/exceeded|too large|maximum/i.test(detalle) ? `${archivo.name} pesa más de lo permitido.` : `No se pudo subir ${archivo.name}${detalle ? `: ${detalle}` : '.'}`));
+        };
+        x.onerror = () => mal(new Error(`No se pudo subir ${archivo.name}: revisa tu conexión.`));
+        x.send(archivo);
+      }).catch(async (e) => {
+        // Si la subida con avance falla por algo que no sea el tamaño, se intenta por el camino de siempre.
+        if (/pesa más/.test(e.message)) throw e;
+        const { error } = await sb.storage.from(BUCKET).upload(ruta, archivo, { contentType: archivo.type || 'application/octet-stream' });
+        if (error) throw e;
+        alAvance(1);
+      });
+      return { nombre: archivo.name, tipo: archivo.type || 'application/octet-stream', tamano: archivo.size, ruta };
+    },
+    // archivos: [{ file, meta }] (meta: ancho, alto, duracion, voz, ondas). El primero queda
+    // en `archivo` y los demás en `archivo.otros`.
+    async enviar(canalId, texto, { parentId = null, archivo = null, archivos = [], alAvance = () => {}, enCanal = false } = {}) {
+      const lista = archivo ? [{ file: archivo }, ...archivos] : archivos;
+      const total = lista.reduce((n, a) => n + a.file.size, 0) || 1;
+      const subidos = []; let hecho = 0;
+      for (const a of lista) {
+        const f = await this.subir(canalId, a.file, (p) => alAvance((hecho + p * a.file.size) / total));
+        hecho += a.file.size;
+        subidos.push({ ...f, ...(a.meta || {}) });
       }
-      const m = ok(await sb.from('messages').insert({ channel_id: canalId, user_id: yo.id, parent_id: parentId, texto, archivo: adj }).select().single());
+      const adj = subidos.length ? { ...subidos[0], ...(subidos.length > 1 ? { otros: subidos.slice(1) } : {}) } : null;
+      const m = ok(await sb.from('messages').insert({ channel_id: canalId, user_id: yo.id, parent_id: parentId, texto, archivo: adj, ...(enCanal && parentId ? { en_canal: true } : {}) }).select().single());
       // Pide los avisos push de este mensaje, sin esperar (la base de datos también los pide;
       // el servidor manda uno solo).
       sb.functions.invoke('notificar', { body: { message_id: m.id } }).catch(() => {});
@@ -156,6 +189,56 @@ export function crear(cfg) {
       }
       return data;
     },
+    // Un mensaje suelto (para mostrar el mensaje citado de un enlace).
+    async mensaje(id) {
+      return ok(await sb.from('messages').select('*, reacciones:reactions(message_id, user_id, emoji)').eq('id', id).maybeSingle());
+    },
+    // Deja el canal como no leído desde un mensaje: la lectura retrocede a justo antes.
+    async marcarNoLeido(canalId, desde) {
+      ok(await sb.from('channel_members').update({ last_read_at: new Date(new Date(desde).getTime() - 1).toISOString() }).match({ channel_id: canalId, user_id: yo.id }));
+    },
+    // Mensajes con archivos de un canal (pestaña Archivos), del más nuevo al más viejo.
+    async archivosDeCanal(canalId, tope = 200) {
+      return ok(await sb.from('messages').select('*').eq('channel_id', canalId).not('archivo', 'is', null).order('created_at', { ascending: false }).limit(tope));
+    },
+    // Aplicaciones (bots) que publican donde yo puedo ver: nombre, último mensaje y canales.
+    async bots() {
+      const filas = ok(await sb.from('messages').select('bot_nombre, channel_id, created_at').not('bot_nombre', 'is', null).order('created_at', { ascending: false }).limit(1000));
+      const mapa = new Map();
+      for (const f of filas) {
+        if (!mapa.has(f.bot_nombre)) mapa.set(f.bot_nombre, { nombre: f.bot_nombre, ultimo: f.created_at, canales: [] });
+        const b = mapa.get(f.bot_nombre); if (!b.canales.includes(f.channel_id)) b.canales.push(f.channel_id);
+      }
+      return [...mapa.values()];
+    },
+    async mensajesDeBot(nombre, tope = 150) {
+      const filas = ok(await sb.from('messages').select('*, reacciones:reactions(message_id, user_id, emoji)').eq('bot_nombre', nombre).order('created_at', { ascending: false }).limit(tope));
+      return filas.reverse();
+    },
+    // Título, descripción e imagen de una página (función "vista-previa"). Sin la función
+    // publicada devuelve null y el enlace queda como enlace.
+    async vistaPrevia(url) {
+      const { data, error } = await sb.functions.invoke('vista-previa', { body: { url } });
+      if (error || !data || data.error) return null;
+      return data;
+    },
+    // ---------- como Slack (migración 011) ----------
+    // 0 si la base todavía no tiene la migración: la app esconde lo que depende de ella.
+    async version() { const { data, error } = await sb.rpc('charla_version'); return error ? 0 : Number(data) || 0; },
+    async hilos() { return ok(await sb.rpc('mis_hilos')); },
+    async leerHilo(padreId) { ok(await sb.rpc('leer_hilo', { p_padre: padreId })); },
+    urlWebhook(token) { return `${cfg.supabaseUrl}/functions/v1/webhook?token=${token}`; },
+    async webhooks() { return ok(await sb.rpc('mis_webhooks')); },
+    async crearWebhook(canalId, nombre, descripcion) { return ok(await sb.rpc('crear_webhook', { p_canal: canalId, p_nombre: nombre, p_descripcion: descripcion })); },
+    async borrarWebhook(id) { ok(await sb.rpc('borrar_webhook', { p_id: id })); },
+    async automatizaciones() { return ok(await sb.from('automatizaciones').select('*').order('created_at')); },
+    async crearAutomatizacion(canalId, nombre, url, palabra) { ok(await sb.from('automatizaciones').insert({ channel_id: canalId, nombre, url, palabra: palabra || '' })); },
+    async borrarAutomatizacion(id) { ok(await sb.from('automatizaciones').delete().eq('id', id)); },
+    async programados() { return ok(await sb.from('programados').select('*').order('enviar_en')); },
+    async programar(canalId, texto, cuando, { repetir = null, parentId = null } = {}) {
+      ok(await sb.from('programados').insert({ channel_id: canalId, texto, enviar_en: new Date(cuando).toISOString(), repetir, parent_id: parentId }));
+    },
+    async borrarProgramado(id) { ok(await sb.from('programados').delete().eq('id', id)); },
     async buscar(q) {
       const t = q.replace(/[%_,()]/g, ' ').trim();
       if (!t) return [];

@@ -2,7 +2,7 @@
 // para que dos pestañas del mismo navegador se vean en tiempo real.
 // Cada pestaña puede entrar como una persona distinta.
 
-const CLAVE = 'charla-demo-v2';
+const CLAVE = 'charla-demo-v3';
 const CLAVE_YO = 'charla-demo-yo';
 const LIMITE_ARCHIVO = 1.5 * 1024 * 1024;
 
@@ -40,6 +40,8 @@ function semilla() {
     m(marketing, 'u-camila', 'Subí los 3 creativos nuevos del retiro. El que mejor rinde es el del testimonio, `CPA` USD 18.', 60 * 5),
     m(marketing, 'u-franco', 'Buenísimo. Lo duplicamos mañana con presupuesto x2 y vemos si aguanta el costo.', 60 * 4),
     m(alertas, null, '⚠️ 3 oportunidades llevan más de 48 h sin moverse en *Ventas Front*.', 90, { bot_nombre: 'CRM' }),
+    m(alertas, null, 'Reporte diario listo: <https://example.com/reporte|ver el reporte> · 12 agendas, 3 ventas.', 30, { bot_nombre: 'Reportes NNK' }),
+    m(francoDiego, null, 'Recordatorio: la llamada con el equipo empieza en 10 minutos.', 20, { bot_nombre: 'Recordatorios' }),
     m(random, 'u-valentina', '¿Alguien sabe de un buen café cerca de la oficina? ☕', 60 * 30),
     m(ventas, 'u-tomas', 'Hoy cerramos 2 de 5 llamadas. Mañana hay 7 agendadas.', 60 * 3),
     m(finanzas, 'u-diego', 'Ya quedó pagada la pauta de noviembre.', 60 * 7),
@@ -166,13 +168,16 @@ export function crear() {
     async mensajes(canalId) {
       return db.mensajes.filter((m) => m.channel_id === canalId).map(conReacciones);
     },
-    async enviar(canalId, texto, { parentId = null, archivo = null } = {}) {
-      let adj = null;
-      if (archivo) {
-        if (archivo.size > LIMITE_ARCHIVO) throw new Error('En la demo los archivos pueden pesar hasta 1,5 MB (con el servidor real, 25 MB).');
-        adj = { nombre: archivo.name, tipo: archivo.type, tamano: archivo.size, ruta: await leerArchivo(archivo) };
+    async enviar(canalId, texto, { parentId = null, archivo = null, archivos = [], alAvance = () => {}, enCanal = false } = {}) {
+      const lista = archivo ? [{ file: archivo }, ...archivos] : archivos;
+      const subidos = [];
+      for (const [i, a] of lista.entries()) {
+        if (a.file.size > LIMITE_ARCHIVO) throw new Error('En la demo los archivos pueden pesar hasta 1,5 MB (con el servidor real, 25 MB).');
+        subidos.push({ nombre: a.file.name, tipo: a.file.type, tamano: a.file.size, ruta: await leerArchivo(a.file), ...(a.meta || {}) });
+        alAvance((i + 1) / lista.length);
       }
-      const m = { id: uid(), channel_id: canalId, user_id: yo.id, bot_nombre: null, parent_id: parentId, texto, archivo: adj, editado: false, created_at: new Date().toISOString() };
+      const adj = subidos.length ? { ...subidos[0], ...(subidos.length > 1 ? { otros: subidos.slice(1) } : {}) } : null;
+      const m = { id: uid(), channel_id: canalId, user_id: yo.id, bot_nombre: null, parent_id: parentId, texto, archivo: adj, editado: false, en_canal: Boolean(enCanal && parentId), created_at: new Date().toISOString() };
       db.mensajes.push(m);
       emitir({ t: 'msg', tipo: 'INSERT', nuevo: m });
       return { ...m, reacciones: [] };
@@ -241,6 +246,74 @@ export function crear() {
       return db.mensajes.filter((m) => visibles.has(m.channel_id) && m.created_at > desde)
         .sort((a, b) => a.created_at.localeCompare(b.created_at)).slice(0, tope).map(conReacciones);
     },
+    async mensaje(id) { const m = db.mensajes.find((x) => x.id === id); return m && puedeVer(buscarCanal(m.channel_id)) ? conReacciones(m) : null; },
+    async marcarNoLeido(canalId, desde) { db.lecturas[`${canalId}:${yo.id}`] = new Date(new Date(desde).getTime() - 1).toISOString(); guardar(); },
+    async archivosDeCanal(canalId) {
+      return db.mensajes.filter((m) => m.channel_id === canalId && m.archivo).sort((a, b) => b.created_at.localeCompare(a.created_at));
+    },
+    async bots() {
+      const visibles = new Set(db.canales.filter(puedeVer).map((c) => c.id)); const mapa = new Map();
+      for (const m of db.mensajes.filter((x) => x.bot_nombre && visibles.has(x.channel_id)).sort((a, b) => b.created_at.localeCompare(a.created_at))) {
+        if (!mapa.has(m.bot_nombre)) mapa.set(m.bot_nombre, { nombre: m.bot_nombre, ultimo: m.created_at, canales: [] });
+        const b = mapa.get(m.bot_nombre); if (!b.canales.includes(m.channel_id)) b.canales.push(m.channel_id);
+      }
+      return [...mapa.values()];
+    },
+    async mensajesDeBot(nombre) {
+      const visibles = new Set(db.canales.filter(puedeVer).map((c) => c.id));
+      return db.mensajes.filter((m) => m.bot_nombre === nombre && visibles.has(m.channel_id)).sort((a, b) => a.created_at.localeCompare(b.created_at)).map(conReacciones);
+    },
+    // En la demo no hay servidor que lea páginas; las pruebas pueden poner uno de mentira.
+    async vistaPrevia(url) { return window.__charlaVistaPrevia ? window.__charlaVistaPrevia(url) : null; },
+    // ---------- como Slack: lo mismo que la migración 011, guardado en el navegador ----------
+    async version() { return 11; },
+    async hilos() {
+      const visibles = new Set(db.canales.filter(puedeVer).map((c) => c.id)); db.hilosLeidos ||= {};
+      return db.mensajes.filter((p) => !p.parent_id && visibles.has(p.channel_id)).map((p) => {
+        const resp = db.mensajes.filter((r) => r.parent_id === p.id).sort((a, b) => a.created_at.localeCompare(b.created_at));
+        if (!resp.length || !(p.user_id === yo.id || resp.some((r) => r.user_id === yo.id))) return null;
+        const mia = resp.filter((r) => r.user_id === yo.id).pop()?.created_at || '';
+        const desde = [db.hilosLeidos[`${p.id}:${yo.id}`] || '', mia].sort().pop();
+        const u = resp[resp.length - 1];
+        return { ...p, respuestas: resp.length, ultima: u.created_at, ultima_user: u.user_id, ultima_texto: u.texto, sin_leer: resp.filter((r) => r.user_id !== yo.id && r.created_at > desde).length };
+      }).filter(Boolean).sort((a, b) => b.ultima.localeCompare(a.ultima));
+    },
+    async leerHilo(padreId) { db.hilosLeidos ||= {}; db.hilosLeidos[`${padreId}:${yo.id}`] = new Date().toISOString(); guardar(); },
+    urlWebhook(token) { return `https://ejemplo.supabase.co/functions/v1/webhook?token=${token}`; },
+    async webhooks() { return (db.webhooks ||= []).filter((w) => buscarCanal(w.channel_id).miembros.includes(yo.id)).map((w) => ({ ...w, token: w.creado_por === yo.id ? w.token : null })); },
+    async crearWebhook(canalId, nombre, descripcion) {
+      const w = { id: uid(), token: uid().replace(/-/g, '') + uid().replace(/-/g, ''), channel_id: canalId, nombre, descripcion, creado_por: yo.id, created_at: new Date().toISOString(), ultimo_uso: null };
+      (db.webhooks ||= []).push(w); guardar(); return w.token;
+    },
+    async borrarWebhook(id) { db.webhooks = (db.webhooks || []).filter((w) => w.id !== id); guardar(); },
+    // Para probar una aplicación en la demo: window.__charlaWebhook(token, 'texto')
+    __publicar(token, texto) {
+      const w = (db.webhooks || []).find((x) => x.token === token); if (!w) throw new Error('Token inválido');
+      const m = { id: uid(), channel_id: w.channel_id, user_id: null, bot_nombre: w.nombre, parent_id: null, texto, archivo: null, editado: false, created_at: new Date().toISOString() };
+      w.ultimo_uso = m.created_at; db.mensajes.push(m); emitir({ t: 'msg', tipo: 'INSERT', nuevo: m });
+    },
+    async automatizaciones() { return (db.automatizaciones ||= []).filter((a) => buscarCanal(a.channel_id).miembros.includes(yo.id)); },
+    async crearAutomatizacion(canalId, nombre, url, palabra) {
+      if (!/^https:\/\/\S+$/.test(url)) throw new Error('La dirección tiene que empezar con https://');
+      (db.automatizaciones ||= []).push({ id: uid(), channel_id: canalId, nombre, url, palabra: palabra || '', creado_por: yo.id, created_at: new Date().toISOString() }); guardar();
+    },
+    async borrarAutomatizacion(id) { db.automatizaciones = (db.automatizaciones || []).filter((a) => a.id !== id || a.creado_por !== yo.id); guardar(); },
+    async programados() { return (db.programados ||= []).filter((p) => p.user_id === yo.id).sort((a, b) => a.enviar_en.localeCompare(b.enviar_en)); },
+    async programar(canalId, texto, cuando, { repetir = null, parentId = null } = {}) {
+      (db.programados ||= []).push({ id: uid(), channel_id: canalId, user_id: yo.id, parent_id: parentId, texto, enviar_en: new Date(cuando).toISOString(), repetir, created_at: new Date().toISOString() }); guardar();
+    },
+    async borrarProgramado(id) { db.programados = (db.programados || []).filter((p) => p.id !== id); guardar(); },
+    // El "reloj" de la demo: publica lo vencido (en el servidor lo hace la base cada minuto).
+    __reloj() {
+      const ahora = new Date().toISOString();
+      for (const p of (db.programados || []).filter((x) => x.user_id === yo?.id && x.enviar_en <= ahora)) {
+        const m = { id: uid(), channel_id: p.channel_id, user_id: p.user_id, bot_nombre: null, parent_id: p.parent_id, texto: p.texto, archivo: null, editado: false, created_at: ahora };
+        db.mensajes.push(m);
+        if (p.repetir) p.enviar_en = new Date(new Date(p.enviar_en).getTime() + (p.repetir === 'semanal' ? 7 : 1) * 864e5).toISOString();
+        else db.programados = db.programados.filter((x) => x.id !== p.id);
+        emitir({ t: 'msg', tipo: 'INSERT', nuevo: m });
+      }
+    },
     async buscar(q) {
       const visibles = new Set(db.canales.filter(puedeVer).map((c) => c.id));
       const t = q.toLowerCase();
@@ -258,6 +331,8 @@ export function crear() {
     },
     suscribir(handlers) {
       h = handlers;
+      setInterval(() => this.__reloj(), 5000);
+      window.__charlaWebhook = (token, texto) => this.__publicar(token, texto);
       bc?.postMessage({ t: 'hola', id: yo.id, responder: true });
       setInterval(() => { bc?.postMessage({ t: 'hola', id: yo.id }); presencia(); }, 10000);
       addEventListener('pagehide', () => bc?.postMessage({ t: 'adios', id: yo.id }));

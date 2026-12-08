@@ -32,7 +32,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         config.applicationNameForUserAgent = "CharlaMac/1.0"
         let contenido = WKUserContentController()
         contenido.add(self, name: "charla")
-        contenido.addUserScript(WKUserScript(source: "window.charlaEscritorio = true;", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        // charlaMicrofono: esta versión de la app deja grabar notas de voz (ver requestMediaCapturePermissionFor).
+        contenido.addUserScript(WKUserScript(source: "window.charlaEscritorio = true; window.charlaMicrofono = true;", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         config.userContentController = contenido
 
         web = WKWebView(frame: .zero, configuration: config)
@@ -236,6 +237,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                  for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if let url = action.request.url { NSWorkspace.shared.open(url) }
         return nil
+    }
+
+    // Notas de voz: Charla puede usar el micrófono (macOS pregunta una sola vez); nada más.
+    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                 initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
+                 decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        decisionHandler(origin.host == URL_CHARLA.host && type == .microphone ? .grant : .deny)
     }
 
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
