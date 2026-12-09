@@ -104,6 +104,9 @@ export function crear(cfg) {
     // archivos: [{ file, meta }] (meta: ancho, alto, duracion, voz, ondas). El primero queda
     // en `archivo` y los demás en `archivo.otros`.
     async enviar(canalId, texto, { parentId = null, archivo = null, archivos = [], alAvance = () => {}, enCanal = false } = {}) {
+      // Sin sesión, Supabase rechaza el mensaje con un error de permisos que nadie entiende.
+      const { data: { session } } = await sb.auth.getSession();
+      if (!session) throw new Error('Se cerró tu sesión. Copia tu mensaje, recarga Charla (⌘R) y vuelve a entrar.');
       const lista = archivo ? [{ file: archivo }, ...archivos] : archivos;
       const total = lista.reduce((n, a) => n + a.file.size, 0) || 1;
       const subidos = []; let hecho = 0;
